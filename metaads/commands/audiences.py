@@ -1,5 +1,6 @@
 """Commands: audiences, audience-create-website, audience-create-customerlist,
-audience-create-lookalike, audience-add-users.
+audience-create-lookalike, audience-create-engagement, audience-add-users,
+audience-update.
 
 Custom Audiences live on POST /act_<id>/customaudiences. Two flavours here:
 
@@ -186,8 +187,17 @@ def load_customer_csv(path: str, default_country_code: str | None = None) -> tup
 # ---------------------------------------------------------------------------
 
 def build_website_rule(pixel_id: str, retention_seconds: int, event: str | None = None,
-                       url_contains: str | None = None, exclude_event: str | None = None) -> dict:
-    """Flexible rule spec for a WEBSITE custom audience."""
+                       url_contains: str | None = None, exclude_event: str | None = None,
+                       all_visitors: bool = False) -> dict:
+    """Flexible rule spec for a WEBSITE custom audience.
+
+    all_visitors reproduces what the Ads Manager UI calls "All website
+    visitors": an empty url i_contains filter plus template ALL_VISITORS.
+    The shape is copied verbatim from a live audience built in the UI
+    (Gasanova "Web Visitors (180)"), not from the docs, because the
+    template key is what makes Meta show it as All visitors rather than
+    as a URL rule.
+    """
     source = [{"id": str(pixel_id), "type": "pixel"}]
 
     filters = []
@@ -196,15 +206,18 @@ def build_website_rule(pixel_id: str, retention_seconds: int, event: str | None 
     if url_contains:
         filters.append({"field": "url", "operator": "i_contains", "value": url_contains})
 
+    inclusion = {
+        "event_sources": source,
+        "retention_seconds": retention_seconds,
+        "filter": {"operator": "and", "filters": filters},
+    }
+    if all_visitors:
+        inclusion["filter"] = {"operator": "and", "filters": [
+            {"field": "url", "operator": "i_contains", "value": ""}]}
+        inclusion["template"] = "ALL_VISITORS"
+
     rule = {
-        "inclusions": {
-            "operator": "or",
-            "rules": [{
-                "event_sources": source,
-                "retention_seconds": retention_seconds,
-                "filter": {"operator": "and", "filters": filters},
-            }],
-        }
+        "inclusions": {"operator": "or", "rules": [inclusion]}
     }
 
     if exclude_event:
@@ -271,9 +284,13 @@ def cmd_audience_create_website(args) -> None:
     account_id = account_of(args)
     _validate_days(args.days)
 
-    if not args.event and not args.url_contains:
-        _die("ERROR: give at least --event (e.g. --event InitiateCheckout) "
-             "or --url-contains.")
+    all_visitors = bool(getattr(args, "all_visitors", False))
+    if not args.event and not args.url_contains and not all_visitors:
+        _die("ERROR: give at least --event (e.g. --event InitiateCheckout), "
+             "--url-contains, or --all-visitors for every visitor of the site.")
+    if all_visitors and (args.event or args.url_contains):
+        _die("ERROR: --all-visitors already means every visitor; drop --event "
+             "and --url-contains, or drop --all-visitors.")
 
     pixel_id = args.pixel_id
     if pixel_id:
@@ -299,6 +316,7 @@ def cmd_audience_create_website(args) -> None:
         event=args.event,
         url_contains=args.url_contains,
         exclude_event=args.exclude_event,
+        all_visitors=all_visitors,
     )
 
     # No `subtype` here: Meta dropped it for rule-based audiences ("The parameter
@@ -324,7 +342,7 @@ def cmd_audience_create_website(args) -> None:
             return
         print(f"DRY-RUN: would create WEBSITE audience \"{args.name}\" on {account_id}.")
         print(f"  Pixel:     {pixel_id}")
-        print(f"  Include:   {args.event or '(any event)'}"
+        print(f"  Include:   {'ALL VISITORS' if all_visitors else (args.event or '(any event)')}"
               + (f" + url contains \"{args.url_contains}\"" if args.url_contains else ""))
         print(f"  Exclude:   {args.exclude_event or '---'}")
         print(f"  Retention: {args.days} days | prefill: {bool(args.prefill)}")
@@ -583,3 +601,139 @@ def cmd_audience_add_users(args) -> None:
         print(f"Added {sent} people to \"{aud.get('name')}\" ({args.audience_id}).")
         print("  Meta dedupes on the hash, so overlapping rows do not double-count.")
         print("  Size in Ads Manager refreshes within ~an hour.")
+
+
+# ---------------------------------------------------------------------------
+# Engagement audiences (Instagram profile / Facebook page)
+# ---------------------------------------------------------------------------
+
+# Event name per source type. Taken from live audiences in the Gasanova
+# account, not from the docs: the docs list the sources but not which event
+# value means "anyone who interacted with the profile".
+ENGAGEMENT_EVENT = {
+    "ig_business": "ig_business_profile_all",
+    "page": "page_engaged",
+}
+
+
+def build_engagement_rule(sources: list[tuple[str, str]], retention_seconds: int) -> dict:
+    """OR of one rule per source. sources is [(type, id), ...]."""
+    rules = []
+    for src_type, src_id in sources:
+        event = ENGAGEMENT_EVENT[src_type]
+        rules.append({
+            "event_sources": [{"type": src_type, "id": str(src_id)}],
+            "retention_seconds": retention_seconds,
+            "filter": {"operator": "and", "filters": [
+                {"field": "event", "operator": "eq", "value": event}]},
+        })
+    return {"inclusions": {"operator": "or", "rules": rules}}
+
+
+def cmd_audience_create_engagement(args) -> None:
+    """Create an audience of people who engaged with an IG profile or FB page [write]."""
+    account_id = account_of(args)
+    _validate_days(args.days)
+
+    sources: list[tuple[str, str]] = []
+    for ig_id in (args.ig_id or []):
+        ok, msg = clients.check_ig(account_id, ig_id)
+        if msg:
+            print(msg, file=sys.stderr)
+        if not ok:
+            raise SystemExit(2)
+        sources.append(("ig_business", ig_id))
+    for page_id in (args.page_id or []):
+        ok, msg = clients.check_page(account_id, page_id)
+        if msg:
+            print(msg, file=sys.stderr)
+        if not ok:
+            raise SystemExit(2)
+        sources.append(("page", page_id))
+
+    if not sources:
+        _die("ERROR: give at least one --ig-id or --page-id.")
+
+    rule = build_engagement_rule(sources, args.days * 86400)
+    params = {
+        "name": args.name,
+        "retention_days": args.days,
+        "prefill": "true" if args.prefill else "false",
+        "rule": json.dumps(rule),
+    }
+    if args.description:
+        params["description"] = args.description
+
+    if not args.confirm:
+        plan = {"account_id": account_id, "name": args.name,
+                "type": "engagement (rule-based)", "retention_days": args.days,
+                "sources": [{"type": t, "id": i} for t, i in sources], "rule": rule}
+        if args.json:
+            _output_json({"executed": False, "would_create": plan,
+                          "note": "Add --confirm to execute."})
+            return
+        print(f"DRY-RUN: would create ENGAGEMENT audience \"{args.name}\" on {account_id}.")
+        for t, i in sources:
+            print(f"  Source:    {t}:{i}  event {ENGAGEMENT_EVENT[t]}")
+        print(f"  Retention: {args.days} days | prefill: {bool(args.prefill)}")
+        print("  Rule: " + json.dumps(rule, ensure_ascii=False))
+        print("Add --confirm to execute.")
+        return
+
+    data = api._api_call("POST", f"{account_id}/customaudiences", params)
+    result = {"executed": True, "audience_id": data.get("id"), "name": args.name,
+              "sources": [{"type": t, "id": i} for t, i in sources]}
+    if args.json:
+        _output_json(result)
+    else:
+        print(f"Audience created: {data.get('id')} \"{args.name}\" "
+              f"({len(sources)} source(s), {args.days} d).")
+        _err("Note: a fresh audience needs time to populate before it is usable for targeting.")
+
+
+# ---------------------------------------------------------------------------
+# Rename / re-describe an existing audience
+# ---------------------------------------------------------------------------
+
+def cmd_audience_update(args) -> None:
+    """Rename an audience or change its description [write].
+
+    Only name and description. A rule-based audience's rule cannot be edited
+    after creation, so there is deliberately no --rule here: changing who is
+    in an audience means building a new one.
+    """
+    if not args.name and not args.description:
+        _die("ERROR: give --name and/or --description — there is nothing else to change.")
+
+    before = api._api_call("GET", args.audience_id, {"fields": "name,description,subtype"})
+
+    params = {}
+    if args.name:
+        params["name"] = args.name
+    if args.description:
+        params["description"] = args.description
+
+    if not args.confirm:
+        if args.json:
+            _output_json({"executed": False, "audience_id": args.audience_id,
+                          "before": before, "would_set": params,
+                          "note": "Add --confirm to execute."})
+            return
+        print(f"DRY-RUN: would update audience {args.audience_id} ({before.get('subtype')}).")
+        for key, new in params.items():
+            print(f"  {key}:")
+            print(f"    before: {before.get(key) or '(empty)'}")
+            print(f"    after:  {new}")
+        print("Add --confirm to execute.")
+        return
+
+    api._api_call("POST", args.audience_id, params)
+    after = api._api_call("GET", args.audience_id, {"fields": "name,description,subtype"})
+    result = {"executed": True, "audience_id": args.audience_id,
+              "before": before, "after": after}
+    if args.json:
+        _output_json(result)
+    else:
+        print(f"Audience {args.audience_id} updated.")
+        for key in params:
+            print(f"  {key}: {before.get(key) or '(empty)'} -> {after.get(key)}")

@@ -38,6 +38,8 @@ from metaads.commands.audiences import (
     cmd_audience_create_lookalike,
     cmd_audience_create_website,
     cmd_audiences,
+    cmd_audience_create_engagement,
+    cmd_audience_update,
 )
 from metaads.commands.auth import cmd_token_extend, cmd_token_info, cmd_token_set
 from metaads.commands.campaigns import (
@@ -543,7 +545,27 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--days", type=int, default=30, help="Retention 1-365 (default 30)")
     sp.add_argument("--prefill", type=int, choices=[0, 1], default=1,
                     help="Include activity from before creation (default 1)")
+    sp.add_argument("--all-visitors", action="store_true",
+                    help="Everyone who visited the site (the UI's \"All website visitors\")")
     sp.add_argument("--description")
+
+    sp = _cmd(sub, "audience-create-engagement", cmd_audience_create_engagement,
+              "Audience of people who engaged with an IG profile or FB page", write=True)
+    sp.add_argument("--name", required=True, help="Audience name")
+    sp.add_argument("--ig-id", action="append",
+                    help="Instagram business account ID; repeat for several")
+    sp.add_argument("--page-id", action="append",
+                    help="Facebook page ID; repeat for several")
+    sp.add_argument("--days", type=int, default=180, help="Retention 1-365 (default 180)")
+    sp.add_argument("--prefill", type=int, choices=[0, 1], default=1,
+                    help="Include activity from before creation (default 1)")
+    sp.add_argument("--description")
+
+    sp = _cmd(sub, "audience-update", cmd_audience_update,
+              "Rename an audience or change its description", write=True)
+    sp.add_argument("--audience-id", required=True)
+    sp.add_argument("--name", help="New name")
+    sp.add_argument("--description", help="New description")
 
     sp = _cmd(sub, "audience-create-customerlist", cmd_audience_create_customerlist,
               "Customer List audience from CSV (SHA256-hashed locally)", write=True)
